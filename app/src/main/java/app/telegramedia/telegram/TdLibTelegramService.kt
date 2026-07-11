@@ -14,12 +14,16 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import app.telegramedia.stream.HttpStreamServer
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.drinkless.tdlib.TdApi
 import java.io.File
 
@@ -298,6 +302,108 @@ class TdLibTelegramService(
                         /* ttl */ -1,
                         /* count */ -1,
                         /* immunityDelay */ IMMUNITY_DELAY_SECS, // protect just-watched files so the active movie isn't trimmed mid-session
+                        /* fileTypes */ emptyArray<TdApi.FileType>(),
+                        /* chatIds */ LongArray(0),
+                        /* excludeChatIds */ LongArray(0),
+                        /* returnDeletedFileStatistics */ false,
+                        /* chatLimit */ -1,
+                    ),
+                )
+            }
+        }
+    }
+
+    // --- Offline downloads & storage ------------------------------------
+
+    /** App-managed offline directory, OUTSIDE TDLib's file cache (filesDir/tdlib), so
+     *  OptimizeStorage/trimCache can never evict a file the user downloaded for offline. */
+    private fun offlineDir(): File = File(context.filesDir, "offline").apply { mkdirs() }
+
+    // remote.uniqueId is a stable, filesystem-unfriendly token; sanitize it for a filename.
+    private fun safeName(uniqueId: String, fallbackId: Int) =
+        uniqueId.ifEmpty { "s$fallbackId" }.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+    override fun downloadForOffline(item: MediaItem, sourceId: Long): Flow<DownloadState> = channelFlow {
+        val fileId = item.streamId
+        if (fileId == 0) {
+            trySend(DownloadState.Failed("No file"))
+            return@channelFlow
+        }
+        val initial = runCatching { client.send(TdApi.GetFile(fileId)) }.getOrNull()
+        if (initial == null) {
+            trySend(DownloadState.Failed("File unavailable"))
+            return@channelFlow
+        }
+        val uniqueId = initial.remote.uniqueId
+        val total = when {
+            item.sizeBytes > 0 -> item.sizeBytes
+            initial.size > 0 -> initial.size
+            else -> initial.expectedSize
+        }
+
+        // finish() may be reached twice (fast-path below + the updates collector);
+        // run it at most once so a multi-GB file isn't copied twice.
+        val finishing = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        // Copy the completed TDLib file OUT to our own dir, then drop the cache copy.
+        suspend fun finish(file: TdApi.File): Boolean {
+            if (!finishing.compareAndSet(false, true)) return true
+            val src = file.local.path
+            if (src.isEmpty()) { finishing.set(false); return false }
+            val dest = File(offlineDir(), safeName(uniqueId, fileId))
+            // Copying a large movie is blocking I/O; keep it off the collector's
+            // (main) thread to avoid an ANR.
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { File(src).copyTo(dest, overwrite = true) }.isSuccess
+            }
+            if (ok) {
+                client.sendOneWay(TdApi.DeleteFile(fileId)) // reclaim the streamed cache copy
+                trySend(DownloadState.Completed(dest.absolutePath, uniqueId, dest.length()))
+            } else {
+                trySend(DownloadState.Failed("Couldn't save file"))
+            }
+            close()
+            return ok
+        }
+
+        if (initial.local.isDownloadingCompleted && finish(initial)) return@channelFlow
+        trySend(DownloadState.Running(initial.local.downloadedSize, total))
+
+        // Subscribe to progress BEFORE issuing the download, so a fast completion isn't missed.
+        val collector = launch {
+            client.updates.filterIsInstance<TdApi.UpdateFile>().collect { u ->
+                if (u.file.id != fileId) return@collect
+                val local = u.file.local
+                if (local.isDownloadingCompleted) finish(u.file)
+                else trySend(DownloadState.Running(local.downloadedSize, total))
+            }
+        }
+        val started = runCatching { client.send(TdApi.DownloadFile(fileId, 32, 0, 0, false)) }
+        started.onFailure {
+            trySend(DownloadState.Failed(it.message ?: "Download failed"))
+            close()
+        }
+        started.getOrNull()?.let { if (it.local.isDownloadingCompleted) finish(it) }
+
+        awaitClose { collector.cancel() }
+    }
+
+    override fun cancelDownload(item: MediaItem) {
+        if (item.streamId != 0) client.sendOneWay(TdApi.CancelDownloadFile(item.streamId, false))
+    }
+
+    override suspend fun cacheStorageBytes(): Long =
+        runCatching { client.send(TdApi.GetStorageStatisticsFast()) }.getOrNull()?.filesSize ?: 0
+
+    override fun clearCache() {
+        scope.launch {
+            runCatching {
+                client.send(
+                    TdApi.OptimizeStorage(
+                        /* size */ 0, // delete as much as possible
+                        /* ttl */ -1,
+                        /* count */ -1,
+                        /* immunityDelay */ 0,
                         /* fileTypes */ emptyArray<TdApi.FileType>(),
                         /* chatIds */ LongArray(0),
                         /* excludeChatIds */ LongArray(0),

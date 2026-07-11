@@ -20,6 +20,9 @@ whole file is downloaded) via a small loopback HTTP server.
 
 - 🎬 Plays almost anything: libmpv handles arbitrary codecs and containers
 - ⚡ Progressive streaming: playback starts before the file finishes downloading
+- 📥 Offline downloads: fully download a video/audio and watch it with no connection
+- 🗑️ Storage management: delete offline downloads and clear the streamed cache
+- 🐢 Head-start buffer: optionally pre-buffer 30 s–2 min before playback to ride out a poor connection
 - 💬 Real subtitles: SRT, ASS and PGS, with adjustable size
 - 🔊 Multiple audio and subtitle tracks, switchable on the fly
 - 📚 Unified library: aggregates videos across the chats you pick, not one chat at a time
@@ -27,7 +30,7 @@ whole file is downloaded) via a small loopback HTTP server.
 - ⏯️ Resume playback: per-video watch positions, restored on reopen
 - 👆 Gesture controls: swipe for brightness/volume, double-tap to seek
 - 🚀 Adjustable playback speed
-- 🔐 Phone or QR login, with 2FA support
+- 🔐 Phone login, with 2FA support
 - 🌙 Clean dark UI built with Jetpack Compose
 - 🧪 Demo mode: try the whole app with no Telegram account
 

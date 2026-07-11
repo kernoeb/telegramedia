@@ -46,4 +46,19 @@ interface TelegramService {
 
     /** Trim TDLib's on-disk file cache down to a bounded size (fire-and-forget). */
     fun trimCache()
+
+    // --- Offline downloads & storage ------------------------------------
+
+    /** Fully download [item] and copy it into app-managed offline storage (safe from
+     *  cache trimming), emitting progress. Completes with the saved file's local path. */
+    fun downloadForOffline(item: MediaItem, sourceId: Long): Flow<DownloadState>
+
+    /** Cancel an in-progress offline download of [item]. */
+    fun cancelDownload(item: MediaItem)
+
+    /** Total bytes currently used by TDLib's on-disk file cache. */
+    suspend fun cacheStorageBytes(): Long
+
+    /** Aggressively clear TDLib's streamed-file cache (offline downloads live elsewhere and are kept). */
+    fun clearCache()
 }

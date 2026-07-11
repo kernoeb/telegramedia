@@ -71,5 +71,10 @@ interface MediaEngine {
     /** Subtitle size multiplier (1.0 = mpv default). */
     fun setSubtitleScale(scale: Float)
 
+    /** Buffer [seconds] of media ahead before playback begins (and keep that much
+     *  buffered while playing) to ride out a poor connection. 0 = play as soon as ready.
+     *  Must be set BEFORE [open]. */
+    fun setBufferSeconds(seconds: Int)
+
     fun release()
 }

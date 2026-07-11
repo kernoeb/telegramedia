@@ -49,10 +49,23 @@ Two Gradle modules: **`:app`** (UI, player, DI, stream server, Telegram service)
 
 ### `TelegramService` (`telegram/TelegramService.kt`) - the only seam between UI and Telegram
 The whole app talks to this interface; `FakeTelegramService` and `TdLibTelegramService` are
-interchangeable. It exposes auth (`authState: StateFlow<AuthState>` + phone/code/password/QR
+interchangeable. It exposes auth (`authState: StateFlow<AuthState>` + phone/code/password
 methods), chats, `loadChatMedia(chatId)`, and `streamFile(streamId, sizeBytes): Flow<FileStreamState>`
-(emits a playable URL the moment it's ready, then mpv streams). `TdLibTelegramService` drives the
-TDLib auth state machine and maps TDLib messages to the app's `MediaItem`/`TgChat` models.
+(emits a playable URL the moment it's ready, then mpv streams). It also exposes offline downloads
+(`downloadForOffline(item, sourceId): Flow<DownloadState>`, `cancelDownload`) and storage
+(`cacheStorageBytes()`, `clearCache()`). `TdLibTelegramService` drives the TDLib auth state machine
+and maps TDLib messages to the app's `MediaItem`/`TgChat` models.
+
+### Offline downloads (`OfflineStore` + `downloadForOffline`)
+`downloadForOffline` runs `DownloadFile` to completion, then **copies the finished file OUT of
+TDLib's cache dir (`filesDir/tdlib`) into `filesDir/offline/`** and drops the cache copy with
+`DeleteFile`. This is deliberate: TDLib's download list does **not** protect a file from
+`OptimizeStorage`, so the only reliable "keep forever" is to move it outside the managed cache.
+`OfflineStore` (DataStore JSON) persists the registry keyed by `"sourceId:messageId"` so the
+Downloads screen renders with no network. **Never persist a TDLib `file.id`** (session-scoped) - the
+registry keys by the message ref and stores `remote.uniqueId` (stable across sessions) as the
+on-disk filename. Offline playback bypasses streaming: `PlayerScreen` gets a `localPath` and opens
+the file directly.
 
 `:tdlib` module wraps the raw JNI: `TdlibClient.kt` is a coroutine/Flow wrapper over
 `org.drinkless.tdlib.Client`; `TdApi.java`/`Client.java`/`libtdjni.so` are **vendored, not from
@@ -91,7 +104,17 @@ positions. ViewModels are Koin `viewModel { }`; screens get them via `koinViewMo
   causes of the recurring "infinite loader on open".
 - **Storage:** TDLib caches downloaded files forever; bounded via `trimCache()` →
   `OptimizeStorage` (called on auth Ready and on player exit). `CACHE_CAP_BYTES` in
-  `TdLibTelegramService`.
+  `TdLibTelegramService`. **`OptimizeStorage` ignores the download list** - it only spares files by
+  type, age (`immunityDelay`), or chat filter - which is why offline downloads are copied *out* of
+  the cache dir rather than pinned. `clearCache()` (Downloads screen) runs `OptimizeStorage(size=0)`.
+- **Prebuffer:** the "head-start buffer" setting (`prebufferSecs`) is implemented with mpv's own
+  cache-pause machinery, set in `MpvMediaEngine.setBufferSeconds` *before* `loadfile`:
+  `demuxer-readahead-secs` + `cache-pause-initial=yes` + `cache-pause-wait=<secs>`. Do NOT try to
+  gate playback by counting downloaded bytes in the app - nothing downloads until mpv connects to
+  the stream server, so a byte-gate would deadlock. Offline (local) playback passes 0 (no wait).
+- **Blocking copy off the main thread:** `downloadForOffline`'s `channelFlow` runs on the
+  collector's context (a ViewModel = main thread), so the multi-GB `File.copyTo` is wrapped in
+  `withContext(Dispatchers.IO)` - otherwise it ANRs.
 
 ## Verifying on emulator
 

@@ -3,12 +3,14 @@ package app.telegramedia.telegram
 import android.content.Context
 import app.telegramedia.stream.HttpStreamServer
 import app.telegramedia.stream.StaticFileStreamSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import java.io.File
 
 /**
@@ -98,6 +100,26 @@ class FakeTelegramService(private val context: Context) : TelegramService {
     override suspend fun smallFilePath(fileId: Int): String? = copyAsset("demo_thumb.jpg")
 
     override fun trimCache() { /* no-op in demo mode */ }
+
+    override fun downloadForOffline(item: MediaItem, sourceId: Long): Flow<DownloadState> = flow {
+        val total = item.sizeBytes.coerceAtLeast(1)
+        // Simulate a short download so the UI progress path is exercised in demo mode.
+        for (step in 1..4) {
+            delay(250)
+            emit(DownloadState.Running(total * step / 4, total))
+        }
+        val dest = File(offlineDir(), "demo_${sourceId}_${item.messageId}.mkv")
+        File(copyAsset("demo.mkv")).copyTo(dest, overwrite = true)
+        emit(DownloadState.Completed(dest.absolutePath, "demo_${sourceId}_${item.messageId}", dest.length()))
+    }.flowOn(Dispatchers.IO)
+
+    override fun cancelDownload(item: MediaItem) { /* no-op in demo mode */ }
+
+    override suspend fun cacheStorageBytes(): Long = 0
+
+    override fun clearCache() { /* no-op in demo mode */ }
+
+    private fun offlineDir(): File = File(context.filesDir, "offline").apply { mkdirs() }
 
     private fun copyAsset(name: String): String {
         val out = File(context.filesDir, name)

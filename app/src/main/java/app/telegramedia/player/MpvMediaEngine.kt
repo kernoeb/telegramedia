@@ -35,6 +35,15 @@ class MpvMediaEngine(context: Context) : MediaEngine, MPVLib.EventObserver {
         mpv.setOptionString("hwdec", "auto-safe")     // mediacodec where available, sw fallback
         mpv.setOptionString("ao", "audiotrack")
         mpv.setOptionString("save-position-on-quit", "no")
+        // Demuxer cache: keep a large forward buffer so a stalled/slow stream (TDLib
+        // download over a poor connection) doesn't immediately starve playback.
+        // The cap MUST comfortably exceed the largest prebuffer (setBufferSeconds, up to
+        // 120s) worth of packets — otherwise the cache fills before `cache-pause-wait`
+        // seconds are buffered and initial playback never un-pauses. 512MiB covers 120s
+        // up to ~34 Mbps (typical movie/remux bitrates).
+        mpv.setOptionString("cache", "yes")
+        mpv.setOptionString("demuxer-max-bytes", "512MiB")
+        mpv.setOptionString("demuxer-max-back-bytes", "64MiB")
         // Subtitles: size relative to the VIDEO, not the window, so it stays
         // consistent between portrait and landscape (window-relative made it
         // oversized in portrait). Render ASS/PGS/SRT.
@@ -107,6 +116,18 @@ class MpvMediaEngine(context: Context) : MediaEngine, MPVLib.EventObserver {
     override fun setSpeed(speed: Float) = mpv.setPropertyDouble("speed", speed.toDouble())
 
     override fun setSubtitleScale(scale: Float) = mpv.setPropertyDouble("sub-scale", scale.toDouble())
+
+    override fun setBufferSeconds(seconds: Int) {
+        if (seconds > 0) {
+            // Read this far ahead, and gate initial playback on that much data being
+            // buffered (mpv's own cache-pause machinery — no manual byte math needed).
+            mpv.setOptionString("demuxer-readahead-secs", seconds.toString())
+            mpv.setOptionString("cache-pause-initial", "yes")
+            mpv.setOptionString("cache-pause-wait", seconds.toString())
+        } else {
+            mpv.setOptionString("cache-pause-initial", "no")
+        }
+    }
 
     override fun release() {
         runCatching { mpv.removeObserver(this) }

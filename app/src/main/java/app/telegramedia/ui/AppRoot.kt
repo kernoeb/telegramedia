@@ -14,6 +14,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import app.telegramedia.feature.auth.AuthScreen
 import app.telegramedia.feature.auth.AuthViewModel
+import app.telegramedia.feature.downloads.DownloadsScreen
 import app.telegramedia.feature.library.LibraryScreen
 import app.telegramedia.feature.sources.SourcePickerScreen
 import app.telegramedia.player.PlayerScreen
@@ -24,11 +25,14 @@ import org.koin.androidx.compose.koinViewModel
 
 @Serializable private object LibraryRoute
 @Serializable private object SourcePickerRoute
+@Serializable private object DownloadsRoute
 @Serializable private data class PlayerRoute(
     val streamId: Int,
     val title: String,
     val resumeKey: Long,
     val sizeBytes: Long,
+    /** Non-empty when playing an offline download directly from disk. */
+    val localPath: String = "",
 )
 
 @Composable
@@ -54,15 +58,25 @@ private fun AuthedApp(onLogout: () -> Unit) {
     NavHost(navController = navController, startDestination = LibraryRoute) {
         composable<LibraryRoute> {
             LibraryScreen(
-                onPlay = { item ->
-                    navController.navigate(PlayerRoute(item.streamId, item.title, item.messageId, item.sizeBytes))
+                onPlay = { item, localPath ->
+                    navController.navigate(PlayerRoute(item.streamId, item.title, item.messageId, item.sizeBytes, localPath))
                 },
                 onEditSources = { navController.navigate(SourcePickerRoute) },
+                onOpenDownloads = { navController.navigate(DownloadsRoute) },
                 onLogout = onLogout,
             )
         }
         composable<SourcePickerRoute> {
             SourcePickerScreen(onDone = { navController.popBackStack() })
+        }
+        composable<DownloadsRoute> {
+            DownloadsScreen(
+                onPlay = { e ->
+                    // streamId is unused for offline playback — localPath drives it.
+                    navController.navigate(PlayerRoute(0, e.title, e.messageId, e.sizeBytes, e.localPath))
+                },
+                onBack = { navController.popBackStack() },
+            )
         }
         composable<PlayerRoute> { entry ->
             val route = entry.toRoute<PlayerRoute>()
@@ -72,6 +86,7 @@ private fun AuthedApp(onLogout: () -> Unit) {
                 resumeKey = route.resumeKey,
                 sizeBytes = route.sizeBytes,
                 onBack = { navController.popBackStack() },
+                localPath = route.localPath,
             )
         }
     }

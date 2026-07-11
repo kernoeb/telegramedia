@@ -16,6 +16,19 @@ data class MediaItem(
     val thumbnailFileId: Int? = null,
 )
 
+/** Progress of a full offline download (download + copy out of TDLib's cache). */
+sealed interface DownloadState {
+    data class Running(val downloadedBytes: Long, val totalBytes: Long) : DownloadState {
+        val progress: Float
+            get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
+    }
+
+    /** File is saved offline at [localPath]; [remoteUniqueId] is TDLib's stable cross-session id. */
+    data class Completed(val localPath: String, val remoteUniqueId: String, val sizeBytes: Long) : DownloadState
+
+    data class Failed(val message: String) : DownloadState
+}
+
 /** Progress of preparing a file for playback (TDLib progressive download). */
 sealed interface FileStreamState {
     data class Downloading(val downloadedBytes: Long, val totalBytes: Long) : FileStreamState {

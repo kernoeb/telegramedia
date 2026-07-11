@@ -3,6 +3,7 @@ package app.telegramedia.data
 import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -29,6 +30,7 @@ class SettingsStore(private val context: Context) {
     private val subtitleScaleKey = floatPreferencesKey("subtitle_scale")
     private val brightnessKey = floatPreferencesKey("player_brightness")
     private val pendingPhoneKey = stringPreferencesKey("pending_phone")
+    private val prebufferSecsKey = intPreferencesKey("prebuffer_secs")
 
     // distinctUntilChanged: DataStore emits on EVERY write (incl. position saves),
     // so without it these would re-emit the same value and trigger needless reloads.
@@ -59,6 +61,15 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setPlayerBrightness(value: Float) {
         context.dataStore.edit { it[brightnessKey] = value }
+    }
+
+    /** Seconds of media to buffer ahead before playback starts (and to keep buffered
+     *  while playing), to ride out a poor connection. 0 = off (play as soon as ready). */
+    val prebufferSecs: Flow<Int> =
+        context.dataStore.data.map { it[prebufferSecsKey] ?: DEFAULT_PREBUFFER_SECS }.distinctUntilChanged()
+
+    suspend fun setPrebufferSecs(value: Int) {
+        context.dataStore.edit { it[prebufferSecsKey] = value }
     }
 
     // Single source of truth for the per-video key, so save/load can't drift.
@@ -92,5 +103,6 @@ class SettingsStore(private val context: Context) {
 
     companion object {
         const val DEFAULT_SUBTITLE_SCALE = 0.8f
+        const val DEFAULT_PREBUFFER_SECS = 0
     }
 }

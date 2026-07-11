@@ -2,10 +2,15 @@ package app.telegramedia.feature.library
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.telegramedia.data.OfflineEntry
+import app.telegramedia.data.OfflineStore
 import app.telegramedia.data.SettingsStore
+import app.telegramedia.data.offlineKey
+import app.telegramedia.telegram.DownloadState
 import app.telegramedia.telegram.MediaItem
 import app.telegramedia.telegram.TelegramService
 import app.telegramedia.telegram.TgChat
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -14,7 +19,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** A media item plus the source chat it came from. */
@@ -23,6 +30,7 @@ data class LibraryEntry(val item: MediaItem, val sourceId: Long, val sourceTitle
 class LibraryViewModel(
     private val telegram: TelegramService,
     private val settings: SettingsStore,
+    private val offlineStore: OfflineStore,
 ) : ViewModel() {
 
     private val _all = MutableStateFlow<List<LibraryEntry>>(emptyList())
@@ -33,11 +41,22 @@ class LibraryViewModel(
     private val _query = MutableStateFlow("")
     private val _sourceFilter = MutableStateFlow<Long?>(null)
 
+    // Offline downloads (persisted) keyed by "sourceId:messageId", and in-flight
+    // download progress keyed the same way. The card renders from these.
+    private val _downloads = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
+    private val downloadJobs = mutableMapOf<String, Job>()
+
     val sources: StateFlow<List<TgChat>> = _sources.asStateFlow()
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
     val hasSelection: StateFlow<Boolean> = _hasSelection.asStateFlow()
     val query: StateFlow<String> = _query.asStateFlow()
     val sourceFilter: StateFlow<Long?> = _sourceFilter.asStateFlow()
+
+    val downloads: StateFlow<Map<String, DownloadState>> = _downloads.asStateFlow()
+    val offline: StateFlow<Map<String, OfflineEntry>> =
+        offlineStore.entries
+            .map { list -> list.associateBy { it.key } }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     val items: StateFlow<List<LibraryEntry>> =
         combine(_all, _query, _sourceFilter) { all, q, filter ->
@@ -87,4 +106,42 @@ class LibraryViewModel(
 
     fun setQuery(q: String) { _query.value = q }
     fun setSourceFilter(id: Long?) { _sourceFilter.value = id }
+
+    /** Start a full offline download of [entry], tracking progress under its key. */
+    fun download(entry: LibraryEntry) {
+        val key = offlineKey(entry.sourceId, entry.item.messageId)
+        if (downloadJobs.containsKey(key) || offline.value.containsKey(key)) return
+        downloadJobs[key] = viewModelScope.launch {
+            telegram.downloadForOffline(entry.item, entry.sourceId).collect { state ->
+                _downloads.update { it + (key to state) }
+                if (state is DownloadState.Completed) {
+                    offlineStore.add(
+                        OfflineEntry(
+                            key = key,
+                            remoteUniqueId = state.remoteUniqueId,
+                            sourceId = entry.sourceId,
+                            messageId = entry.item.messageId,
+                            title = entry.item.title,
+                            sizeBytes = state.sizeBytes,
+                            durationMs = entry.item.durationMs,
+                            kind = entry.item.kind,
+                            mimeType = entry.item.mimeType,
+                            thumbnailFileId = entry.item.thumbnailFileId,
+                            localPath = state.localPath,
+                        ),
+                    )
+                }
+            }
+            // Clear terminal state once the flow ends (completed or failed).
+            downloadJobs.remove(key)
+            _downloads.update { it - key }
+        }
+    }
+
+    fun cancelDownload(entry: LibraryEntry) {
+        val key = offlineKey(entry.sourceId, entry.item.messageId)
+        downloadJobs.remove(key)?.cancel()
+        telegram.cancelDownload(entry.item)
+        _downloads.update { it - key }
+    }
 }

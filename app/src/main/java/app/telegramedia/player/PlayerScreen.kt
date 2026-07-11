@@ -97,6 +97,7 @@ fun PlayerScreen(
     resumeKey: Long,
     sizeBytes: Long,
     onBack: () -> Unit,
+    localPath: String = "",
 ) {
     val context = LocalContext.current
     val telegram: TelegramService = koinInject()
@@ -105,6 +106,9 @@ fun PlayerScreen(
     val state by engine.state.collectAsStateWithLifecycle()
     val subtitleScale by settings.subtitleScale.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_SUBTITLE_SCALE)
     val savedBrightness by settings.playerBrightness.collectAsStateWithLifecycle(initialValue = -1f)
+    // -1 = setting not loaded yet; gate the initial open on it so the buffer is
+    // configured before loadfile. Offline (local) playback ignores prebuffer.
+    val prebufferSecs by settings.prebufferSecs.collectAsStateWithLifecycle(initialValue = -1)
 
     var stream by remember { mutableStateOf<FileStreamState>(FileStreamState.Downloading(0, 0)) }
     val resolvedPath = (stream as? FileStreamState.Ready)?.localPath
@@ -143,17 +147,23 @@ fun PlayerScreen(
             else ActivityInfo.SCREEN_ORIENTATION_SENSOR
     }
 
-    LaunchedEffect(streamId) {
-        telegram.streamFile(streamId, sizeBytes).collect { stream = it }
+    LaunchedEffect(streamId, localPath) {
+        if (localPath.isNotEmpty()) {
+            // Offline: the file is already fully on disk — play it directly, no streaming.
+            stream = FileStreamState.Ready(localPath)
+        } else {
+            telegram.streamFile(streamId, sizeBytes).collect { stream = it }
+        }
     }
     LaunchedEffect(subtitleScale, opened) {
         if (opened) engine.setSubtitleScale(subtitleScale)
     }
     // Open only once both the surface is attached and the source path is resolved,
     // so loadfile is never issued before mpv has a render surface.
-    LaunchedEffect(resolvedPath, surfaceReady, startPos) {
-        if (resolvedPath != null && surfaceReady && startPos >= 0 && !opened) {
+    LaunchedEffect(resolvedPath, surfaceReady, startPos, prebufferSecs) {
+        if (resolvedPath != null && surfaceReady && startPos >= 0 && prebufferSecs >= 0 && !opened) {
             opened = true
+            engine.setBufferSeconds(if (localPath.isNotEmpty()) 0 else prebufferSecs)
             engine.open(resolvedPath, startPos)
         }
     }
