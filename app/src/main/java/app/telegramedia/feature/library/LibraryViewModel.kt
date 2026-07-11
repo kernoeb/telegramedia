@@ -13,7 +13,9 @@ import app.telegramedia.telegram.TgChat
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -35,7 +37,17 @@ class LibraryViewModel(
 
     private val _all = MutableStateFlow<List<LibraryEntry>>(emptyList())
     private val _sources = MutableStateFlow<List<TgChat>>(emptyList())
-    private val _loading = MutableStateFlow(false)
+    // Starts `true`: on cold start `_all` is empty and the selectedChatIds DataStore
+    // flow hasn't emitted yet, so a `false` here would briefly render the "no videos"
+    // empty state before the first reload begins. Seed it loading so we show the spinner
+    // (or nothing) until the first load actually resolves.
+    private val _loading = MutableStateFlow(true)
+    // Distinct from _loading: drives ONLY the pull-to-refresh spinner. A reload that
+    // resolves from TDLib's local cache flips _loading true→false within one frame, so
+    // (StateFlow being conflated + Compose batching recompositions) the pull indicator
+    // would never observe `true` and would snap back with no feedback. This flag is held
+    // for at least MIN_REFRESH_INDICATOR_MS so the spinner is always visible.
+    private val _refreshing = MutableStateFlow(false)
     private val _hasSelection = MutableStateFlow(true)
 
     private val _query = MutableStateFlow("")
@@ -48,6 +60,7 @@ class LibraryViewModel(
 
     val sources: StateFlow<List<TgChat>> = _sources.asStateFlow()
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
+    val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
     val hasSelection: StateFlow<Boolean> = _hasSelection.asStateFlow()
     val query: StateFlow<String> = _query.asStateFlow()
     val sourceFilter: StateFlow<Long?> = _sourceFilter.asStateFlow()
@@ -66,9 +79,48 @@ class LibraryViewModel(
             }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    // Last selection we were asked to load. `selectedChatIds` is a plain Flow (not a
+    // StateFlow), so refresh() can't read it back — track the latest emission here.
+    private var latestIds: Set<Long> = emptySet()
+    private var reloadJob: Job? = null
+
     init {
         viewModelScope.launch {
-            settings.selectedChatIds.collect { reload(it) }
+            settings.selectedChatIds.collect { ids ->
+                latestIds = ids
+                // A selection change is authoritative: cancel any in-flight reload and
+                // wait for it to unwind (its finally clears _loading) before starting the
+                // new one, so the spinner state can't be left flipped by a lost race.
+                reloadJob?.cancelAndJoin()
+                reloadJob = viewModelScope.launch { reload(ids) }
+            }
+        }
+    }
+
+    /**
+     * Re-fetch chats + media for the current selection (resume / pull-to-refresh).
+     * Best-effort: skips if a reload is already running so overlapping resume + pull
+     * gestures coalesce, and so the ON_RESUME on first launch doesn't duplicate the
+     * init load already in flight.
+     *
+     * [indicate] raises the pull-to-refresh spinner (with a minimum visible duration).
+     * Pass `false` for the on-resume refresh so returning to the screen doesn't flash a
+     * spinner on every navigation back.
+     */
+    fun refresh(indicate: Boolean = false) {
+        if (reloadJob?.isActive == true) return
+        reloadJob = viewModelScope.launch {
+            if (indicate) _refreshing.value = true
+            try {
+                coroutineScope {
+                    // Floor the spinner's on-screen time so a cache-served reload that
+                    // finishes in <1 frame is still perceptible as a refresh.
+                    if (indicate) launch { delay(MIN_REFRESH_INDICATOR_MS) }
+                    reload(latestIds)
+                }
+            } finally {
+                if (indicate) _refreshing.value = false
+            }
         }
     }
 
@@ -77,6 +129,7 @@ class LibraryViewModel(
         if (ids.isEmpty()) {
             _all.value = emptyList()
             _sources.value = emptyList()
+            _loading.value = false // clear the seeded-loading state (no work to do here)
             return
         }
         _loading.value = true
@@ -143,5 +196,9 @@ class LibraryViewModel(
         downloadJobs.remove(key)?.cancel()
         telegram.cancelDownload(entry.item)
         _downloads.update { it - key }
+    }
+
+    private companion object {
+        const val MIN_REFRESH_INDICATOR_MS = 600L
     }
 }

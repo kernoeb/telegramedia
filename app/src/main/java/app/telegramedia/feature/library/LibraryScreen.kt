@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -39,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -57,6 +59,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.telegramedia.telegram.DownloadState
 import app.telegramedia.telegram.MediaItem
@@ -85,12 +89,17 @@ fun LibraryScreen(
     val items by viewModel.items.collectAsStateWithLifecycle()
     val sources by viewModel.sources.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
+    val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val hasSelection by viewModel.hasSelection.collectAsStateWithLifecycle()
     val query by viewModel.query.collectAsStateWithLifecycle()
     val sourceFilter by viewModel.sourceFilter.collectAsStateWithLifecycle()
     val offline by viewModel.offline.collectAsStateWithLifecycle()
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     var searchOpen by remember { mutableStateOf(false) }
+
+    // Re-fetch whenever the Library returns to the foreground — including coming back
+    // from the player or source picker — so videos posted since the last load appear.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refresh() }
 
     Scaffold(
         containerColor = Ink,
@@ -156,36 +165,54 @@ fun LibraryScreen(
                             }
                         }
                     }
-                    if (loading && items.isEmpty()) {
+                    if (loading && items.isEmpty() && !refreshing) {
+                        // Initial / selection-change load only. During a pull-to-refresh
+                        // (`refreshing`) keep the PullToRefreshBox mounted so its own
+                        // indicator stays visible instead of being replaced by this.
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(color = Violet)
                         }
-                    } else if (items.isEmpty()) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("No videos found in the selected sources.", color = TextMuted)
-                        }
                     } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(160.dp),
-                            contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        PullToRefreshBox(
+                            isRefreshing = refreshing,
+                            onRefresh = { viewModel.refresh(indicate = true) },
+                            modifier = Modifier.fillMaxSize(),
                         ) {
-                            // messageId is only unique within a chat; the library
-                            // aggregates several chats, so key by source+message to
-                            // avoid LazyGrid's duplicate-key crash on cross-chat collisions.
-                            items(items, key = { "${it.sourceId}:${it.item.messageId}" }) { entry ->
-                                val key = "${entry.sourceId}:${entry.item.messageId}"
-                                val offlinePath = offline[key]?.localPath
-                                LibraryCard(
-                                    entry = entry,
-                                    showSource = sourceFilter == null,
-                                    offlinePath = offlinePath,
-                                    downloadState = downloads[key],
-                                    onClick = { onPlay(entry.item, offlinePath ?: "") },
-                                    onDownload = { viewModel.download(entry) },
-                                    onCancelDownload = { viewModel.cancelDownload(entry) },
-                                )
+                            if (items.isEmpty()) {
+                                // Wrap the empty state in a scroll container so the pull
+                                // gesture still registers when a source currently has no
+                                // videos — that's exactly when a user pulls to check for
+                                // a just-posted one.
+                                Box(
+                                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("No videos found in the selected sources.", color = TextMuted)
+                                }
+                            } else {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(160.dp),
+                                    contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    // messageId is only unique within a chat; the library
+                                    // aggregates several chats, so key by source+message to
+                                    // avoid LazyGrid's duplicate-key crash on cross-chat collisions.
+                                    items(items, key = { "${it.sourceId}:${it.item.messageId}" }) { entry ->
+                                        val key = "${entry.sourceId}:${entry.item.messageId}"
+                                        val offlinePath = offline[key]?.localPath
+                                        LibraryCard(
+                                            entry = entry,
+                                            showSource = sourceFilter == null,
+                                            offlinePath = offlinePath,
+                                            downloadState = downloads[key],
+                                            onClick = { onPlay(entry.item, offlinePath ?: "") },
+                                            onDownload = { viewModel.download(entry) },
+                                            onCancelDownload = { viewModel.cancelDownload(entry) },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

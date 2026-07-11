@@ -114,7 +114,7 @@ fun AuthScreen(viewModel: AuthViewModel = koinViewModel()) {
 }
 
 @Composable
-private fun Brandmark() {
+internal fun Brandmark() {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             modifier = Modifier

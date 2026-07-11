@@ -88,6 +88,15 @@ screen is an **aggregated video Library** across user-selected chats (not per-ch
 multi-selects chats, `SettingsStore` (DataStore) persists the selection + subtitle scale + resume
 positions. ViewModels are Koin `viewModel { }`; screens get them via `koinViewModel()`.
 
+**Library refresh:** the media list is loaded on demand, not pushed - there's no subscription to
+TDLib new-message updates. `LibraryViewModel.reload()` runs a one-shot `SearchChatMessages` per
+source. It re-runs on chat-selection change (the `selectedChatIds` collector), on screen
+foreground (`LibraryScreen` uses `LifecycleEventEffect(ON_RESUME)` - also fires on return from the
+player/source picker), and on pull-to-refresh (`PullToRefreshBox`). Both UI paths call
+`LibraryViewModel.refresh()`. Selection-change reloads are authoritative (`cancelAndJoin` the prior,
+so the `_loading` finally can't lose a race); `refresh()` is best-effort (skips if a reload is
+already active, which also absorbs the ON_RESUME that fires alongside the init load on cold start).
+
 ## Conventions & gotchas
 
 - **Chat IDs are negative** (channels/supergroups ~ `-100…`). Any `% array.size` must use
