@@ -41,8 +41,20 @@ interface TelegramService {
      *  instantly without querying TDLib for the size. */
     fun streamFile(streamId: Int, sizeBytes: Long): Flow<FileStreamState>
 
+    /** The player is done with [streamId]: stop its stream and its download, unless an offline copy needs it. */
+    fun stopStreaming(streamId: Int)
+
     /** Download a small file (media thumbnail or chat photo) and return its local path (null if none). */
     suspend fun smallFilePath(fileId: Int): String?
+
+    /** A frame grabbed from a video that has no thumbnail, saved as a JPEG. Null if it fails. */
+    suspend fun videoFramePath(item: MediaItem, sourceId: Long): String?
+
+    /** The frame [videoFramePath] already saved for this video, without making one. */
+    suspend fun savedVideoFramePath(item: MediaItem, sourceId: Long): String?
+
+    /** Duration of [item]: from Telegram when known, else read from the file header (documents). */
+    suspend fun durationMs(item: MediaItem, sourceId: Long): Long?
 
     /** Trim TDLib's on-disk file cache down to a bounded size (fire-and-forget). */
     fun trimCache()

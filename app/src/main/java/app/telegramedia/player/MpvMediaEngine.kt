@@ -129,6 +129,10 @@ class MpvMediaEngine(context: Context) : MediaEngine, MPVLib.EventObserver {
         }
     }
 
+    override fun setSubtitleLanguages(codes: String) {
+        mpv.setOptionString("slang", codes)
+    }
+
     override fun release() {
         runCatching { mpv.removeObserver(this) }
         scope.cancel()

@@ -50,8 +50,9 @@ Two Gradle modules: **`:app`** (UI, player, DI, stream server, Telegram service)
 ### `TelegramService` (`telegram/TelegramService.kt`) - the only seam between UI and Telegram
 The whole app talks to this interface; `FakeTelegramService` and `TdLibTelegramService` are
 interchangeable. It exposes auth (`authState: StateFlow<AuthState>` + phone/code/password
-methods), chats, `loadChatMedia(chatId)`, and `streamFile(streamId, sizeBytes): Flow<FileStreamState>`
-(emits a playable URL the moment it's ready, then mpv streams). It also exposes offline downloads
+methods), chats, `loadChatMedia(chatId)`, `streamFile(streamId, sizeBytes): Flow<FileStreamState>`
+(emits a playable URL the moment it's ready, then mpv streams) and `stopStreaming(streamId)` (the
+player calls it on exit). It also exposes offline downloads
 (`downloadForOffline(item, sourceId): Flow<DownloadState>`, `cancelDownload`) and storage
 (`cacheStorageBytes()`, `clearCache()`). `TdLibTelegramService` drives the TDLib auth state machine
 and maps TDLib messages to the app's `MediaItem`/`TgChat` models.
@@ -74,6 +75,27 @@ Maven** (TDLib has no Maven artifact - see `tools/build-tdlib.md` to regenerate)
 ### `MediaEngine` (`player/MediaEngine.kt`) - the playback seam
 `MpvMediaEngine` wraps `dev.jdtech.mpv.MPVLib` (libmpv AAR, Findroid's). `PlayerScreen` hosts a
 `SurfaceView` and drives play/pause/seek, audio + subtitle track pickers, and speed.
+The preferred subtitle language (`SubtitleLanguages`, a `SettingsStore` setting shown in the
+Downloads screen) is passed to mpv's `slang` *before* `loadfile`, like the prebuffer.
+
+### Library media, thumbnails and durations
+`loadChatMedia` pages `SearchChatMessages` (up to `MAX_SEARCH_RESULTS` per filter) over the
+Video, Audio **and Document** filters: a video sent "as a file" (MKV with subtitles, uncompressed
+MP4) is a `MessageDocument`, kept when its MIME type (checked first) or extension is media. Each
+`MediaItem` carries an `author` (the sender; in Saved Messages, the forward origin instead) for the
+library's People filter.
+
+Documents have no duration, and often no thumbnail. `videoFramePath` / `durationMs` open the file
+with `MediaMetadataRetriever` over `TdlibFileDataSource` (a `MediaDataSource` that downloads 1 MiB
+chunks at priority 1 via synchronous `DownloadFile` + `ReadFilePart`). Rules:
+- Cards ask only while on screen (`LaunchedEffect`); one probe at a time (`probeLock`); cancelling
+  the card stops the reads. Byte caps: 64 chunks for a frame, 8 for a duration.
+- A probe gives up if the file is already downloading (`isDownloadingActive`): a new `DownloadFile`
+  would replace the player's or offline copy's download of the same file.
+- Frames try 10/25/40/60% and keep the first that is not dark (`averageLuma`). A Telegram thumbnail
+  that is almost black is replaced the same way.
+- Frames (`.jpg`) and durations (`.duration`) are saved in `cacheDir/thumbs/<sourceId>_<messageId>`,
+  deleted on logout (`recreateClient`) because chat and message ids differ per account.
 
 ### Progressive streaming (`stream/HttpStreamServer.kt`)
 A localhost-only HTTP/1.1 server with `Range` support; mpv opens `http://127.0.0.1:<port>/<key>`
@@ -81,12 +103,21 @@ and reads bytes as they arrive. Source-agnostic via the `StreamSource` interface
 (real - drives TDLib `DownloadFile`/`GetFile`, seeks by re-downloading at an offset) and a static
 source for the fake/complete-file path. Native FFmpeg sockets bypass Android cleartext policy.
 
+**A TDLib file has holes** (resume, forward seeks and thumbnail probes download from the middle).
+So the server reads only what `readableFrom(offset)` (`GetFileDownloadedPrefixSize`) says is on
+disk at that exact offset, and asks `seekTo` again when a read stalls. Never derive availability
+from `downloadOffset + downloadedPrefixSize`: it served zeros from holes, mpv lost its place, and
+seeks landed minutes off. `seekTo` skips the request when the running download is about to reach
+the offset, so repeated calls don't thrash. The stream download runs to the end of the file, so
+`stopStreaming` unregisters the source and sends `CancelDownloadFile` (unless an offline download
+of that file is running).
+
 ### UI / navigation (`ui/AppRoot.kt`)
 Compose with type-safe `@Serializable` nav routes. `AppRoot` gates on `AuthState.Ready`: unauth →
 `AuthScreen`, auth → NavHost over `LibraryRoute` → `SourcePickerRoute` / `PlayerRoute`. The home
 screen is an **aggregated video Library** across user-selected chats (not per-chat) - `SourcePicker`
-multi-selects chats, `SettingsStore` (DataStore) persists the selection + subtitle scale + resume
-positions. ViewModels are Koin `viewModel { }`; screens get them via `koinViewModel()`.
+multi-selects chats, `SettingsStore` (DataStore) persists the selection, type filter, subtitle
+scale and language, and resume positions. ViewModels are Koin `viewModel { }`; screens get them via `koinViewModel()`.
 
 **Library refresh:** the media list is loaded on demand, not pushed - there's no subscription to
 TDLib new-message updates. `LibraryViewModel.reload()` runs a one-shot `SearchChatMessages` per
@@ -96,6 +127,11 @@ player/source picker), and on pull-to-refresh (`PullToRefreshBox`). Both UI path
 `LibraryViewModel.refresh()`. Selection-change reloads are authoritative (`cancelAndJoin` the prior,
 so the `_loading` finally can't lose a race); `refresh()` is best-effort (skips if a reload is
 already active, which also absorbs the ON_RESUME that fires alongside the init load on cold start).
+
+**Library filters:** type (persisted), person and source chips, plus search. `LibraryViewModel.view`
+emits the filtered list with a `filtersVersion` counter; the screen scrolls to the top when the
+counter changes, once the new list is composed. Scrolling on the filter value itself ran before the
+new list arrived, and the grid's key-based position kept the old item in view.
 
 ## Conventions & gotchas
 

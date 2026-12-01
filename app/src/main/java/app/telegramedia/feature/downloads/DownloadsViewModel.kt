@@ -31,6 +31,9 @@ class DownloadsViewModel(
     val prebufferSecs: StateFlow<Int> =
         settings.prebufferSecs.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsStore.DEFAULT_PREBUFFER_SECS)
 
+    val subtitleLanguage: StateFlow<String> =
+        settings.subtitleLanguage.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsStore.DEFAULT_SUBTITLE_LANGUAGE)
+
     init {
         refreshCache()
     }
@@ -57,5 +60,9 @@ class DownloadsViewModel(
 
     fun setPrebufferSecs(value: Int) {
         viewModelScope.launch { settings.setPrebufferSecs(value) }
+    }
+
+    fun setSubtitleLanguage(id: String) {
+        viewModelScope.launch { settings.setSubtitleLanguage(id) }
     }
 }

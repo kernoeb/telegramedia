@@ -1,6 +1,7 @@
 package app.telegramedia.data
 
 import android.content.Context
+import app.telegramedia.telegram.MediaKind
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -31,6 +32,8 @@ class SettingsStore(private val context: Context) {
     private val brightnessKey = floatPreferencesKey("player_brightness")
     private val pendingPhoneKey = stringPreferencesKey("pending_phone")
     private val prebufferSecsKey = intPreferencesKey("prebuffer_secs")
+    private val kindFilterKey = stringPreferencesKey("kind_filter")
+    private val subtitleLanguageKey = stringPreferencesKey("subtitle_language")
 
     // distinctUntilChanged: DataStore emits on EVERY write (incl. position saves),
     // so without it these would re-emit the same value and trigger needless reloads.
@@ -72,6 +75,23 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[prebufferSecsKey] = value }
     }
 
+    /** Id of the preferred subtitle language (see SubtitleLanguages). */
+    val subtitleLanguage: Flow<String> =
+        context.dataStore.data.map { it[subtitleLanguageKey] ?: DEFAULT_SUBTITLE_LANGUAGE }.distinctUntilChanged()
+
+    suspend fun setSubtitleLanguage(id: String) {
+        context.dataStore.edit { it[subtitleLanguageKey] = id }
+    }
+
+    /** Media type the library shows; null = all types. */
+    val kindFilter: Flow<MediaKind?> = context.dataStore.data.map { prefs ->
+        prefs[kindFilterKey]?.let { name -> MediaKind.entries.firstOrNull { it.name == name } }
+    }.distinctUntilChanged()
+
+    suspend fun setKindFilter(kind: MediaKind?) {
+        context.dataStore.edit { if (kind == null) it.remove(kindFilterKey) else it[kindFilterKey] = kind.name }
+    }
+
     // Single source of truth for the per-video key, so save/load can't drift.
     private fun posKey(key: Long) = longPreferencesKey("pos_$key")
 
@@ -104,5 +124,6 @@ class SettingsStore(private val context: Context) {
     companion object {
         const val DEFAULT_SUBTITLE_SCALE = 0.8f
         const val DEFAULT_PREBUFFER_SECS = 0
+        const val DEFAULT_SUBTITLE_LANGUAGE = "fr"
     }
 }

@@ -2,6 +2,8 @@ package app.telegramedia.feature.downloads
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.telegramedia.data.OfflineEntry
+import app.telegramedia.player.SubtitleLanguages
 import app.telegramedia.telegram.MediaKind
 import app.telegramedia.ui.components.rememberSmallFilePath
 import app.telegramedia.ui.theme.Ink
@@ -74,6 +77,7 @@ fun DownloadsScreen(
     val entries by viewModel.entries.collectAsStateWithLifecycle()
     val cacheBytes by viewModel.cacheBytes.collectAsStateWithLifecycle()
     val prebufferSecs by viewModel.prebufferSecs.collectAsStateWithLifecycle()
+    val subtitleLanguage by viewModel.subtitleLanguage.collectAsStateWithLifecycle()
     val offlineBytes = entries.sumOf { it.sizeBytes }
 
     Scaffold(
@@ -113,6 +117,25 @@ fun DownloadsScreen(
                                 selected = prebufferSecs == secs,
                                 onClick = { viewModel.setPrebufferSecs(secs) },
                                 label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Violet),
+                            )
+                        }
+                    }
+                    Text(
+                        "Subtitles to turn on when a video has them.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted,
+                        modifier = Modifier.padding(top = 14.dp, bottom = 8.dp),
+                    )
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        SubtitleLanguages.all.forEach { language ->
+                            FilterChip(
+                                selected = subtitleLanguage == language.id,
+                                onClick = { viewModel.setSubtitleLanguage(language.id) },
+                                label = { Text(language.label) },
                                 colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Violet),
                             )
                         }

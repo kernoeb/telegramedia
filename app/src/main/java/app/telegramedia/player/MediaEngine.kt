@@ -76,5 +76,9 @@ interface MediaEngine {
      *  Must be set BEFORE [open]. */
     fun setBufferSeconds(seconds: Int)
 
+    /** Subtitle language tags to turn on by preference ("fr,fre,fra"), or "" for none.
+     *  Must be set BEFORE [open]. */
+    fun setSubtitleLanguages(codes: String)
+
     fun release()
 }

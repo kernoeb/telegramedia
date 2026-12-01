@@ -1,5 +1,10 @@
 package app.telegramedia.feature.library
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -12,11 +17,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -24,7 +31,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.KeyboardDoubleArrowDown
+import androidx.compose.material.icons.filled.KeyboardDoubleArrowUp
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.MusicNote
@@ -33,8 +44,12 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +61,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,8 +83,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.telegramedia.telegram.DownloadState
+import app.telegramedia.telegram.MediaAuthor
 import app.telegramedia.telegram.MediaItem
 import app.telegramedia.telegram.MediaKind
+import app.telegramedia.telegram.TelegramService
 import app.telegramedia.ui.components.rememberSmallFilePath
 import app.telegramedia.ui.theme.Ink
 import app.telegramedia.ui.theme.InkCard
@@ -72,10 +94,19 @@ import app.telegramedia.ui.theme.Teal
 import app.telegramedia.ui.theme.TextMuted
 import app.telegramedia.ui.theme.TextSecondary
 import app.telegramedia.ui.theme.Violet
+import app.telegramedia.util.averageLuma
 import app.telegramedia.util.formatHms
 import coil3.compose.AsyncImage
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,7 +117,8 @@ fun LibraryScreen(
     onLogout: () -> Unit,
     viewModel: LibraryViewModel = koinViewModel(),
 ) {
-    val items by viewModel.items.collectAsStateWithLifecycle()
+    val view by viewModel.view.collectAsStateWithLifecycle()
+    val items = view.entries
     val sources by viewModel.sources.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
@@ -95,7 +127,23 @@ fun LibraryScreen(
     val sourceFilter by viewModel.sourceFilter.collectAsStateWithLifecycle()
     val offline by viewModel.offline.collectAsStateWithLifecycle()
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    val kindFilter by viewModel.kindFilter.collectAsStateWithLifecycle()
+    val authors by viewModel.authors.collectAsStateWithLifecycle()
+    val authorFilter by viewModel.authorFilter.collectAsStateWithLifecycle()
     var searchOpen by remember { mutableStateOf(false) }
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    // Items are oldest first, so the newest posts sit at the bottom of a long grid.
+    val canScrollDown by remember { derivedStateOf { gridState.canScrollForward } }
+    val canScrollUp by remember { derivedStateOf { gridState.canScrollBackward } }
+    // Saveable so coming back from the player keeps the scroll position.
+    var scrolledForVersion by rememberSaveable { mutableIntStateOf(view.filtersVersion) }
+    LaunchedEffect(view.filtersVersion) {
+        if (view.filtersVersion != scrolledForVersion) {
+            scrolledForVersion = view.filtersVersion
+            gridState.scrollToItem(0)
+        }
+    }
 
     // Re-fetch whenever the Library returns to the foreground — including coming back
     // from the player or source picker — so videos posted since the last load appear.
@@ -103,6 +151,30 @@ fun LibraryScreen(
 
     Scaffold(
         containerColor = Ink,
+        floatingActionButton = {
+            if (hasSelection && items.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (canScrollUp) {
+                        SmallFloatingActionButton(
+                            onClick = { scope.launch { gridState.scrollToItem(0) } },
+                            containerColor = Violet,
+                            contentColor = Color.White,
+                        ) {
+                            Icon(Icons.Filled.KeyboardDoubleArrowUp, contentDescription = "Go to oldest")
+                        }
+                    }
+                    if (canScrollDown) {
+                        SmallFloatingActionButton(
+                            onClick = { scope.launch { gridState.scrollToItem(items.lastIndex) } },
+                            containerColor = Violet,
+                            contentColor = Color.White,
+                        ) {
+                            Icon(Icons.Filled.KeyboardDoubleArrowDown, contentDescription = "Go to newest")
+                        }
+                    }
+                }
+            }
+        },
         topBar = {
             TopAppBar(
                 title = { Text("Telegramedia", fontWeight = FontWeight.SemiBold) },
@@ -143,16 +215,28 @@ fun LibraryScreen(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
-                    if (sources.size > 1) {
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(null to "All", MediaKind.VIDEO to "Videos", MediaKind.AUDIO to "Audio").forEach { (kind, label) ->
+                            FilterChip(
+                                selected = kindFilter == kind,
+                                onClick = { viewModel.setKindFilter(kind) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Teal),
+                            )
+                        }
+                        if (authors.size > 1 || authorFilter != null) {
+                            AuthorChip(authors, authorFilter, viewModel::setAuthorFilter)
+                        }
+                        if (sources.size > 1) {
+                            VerticalDivider(Modifier.height(32.dp).align(Alignment.CenterVertically), color = TextMuted)
                             FilterChip(
                                 selected = sourceFilter == null,
                                 onClick = { viewModel.setSourceFilter(null) },
-                                label = { Text("All") },
+                                label = { Text("All sources") },
                                 colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Violet),
                             )
                             sources.forEach { src ->
@@ -187,10 +271,11 @@ fun LibraryScreen(
                                     Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text("No videos found in the selected sources.", color = TextMuted)
+                                    Text("Nothing found in the selected sources.", color = TextMuted)
                                 }
                             } else {
                                 LazyVerticalGrid(
+                                    state = gridState,
                                     columns = GridCells.Adaptive(160.dp),
                                     contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -217,6 +302,36 @@ fun LibraryScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Pick one person's posts. Lists the authors of what the other filters show. */
+@Composable
+private fun AuthorChip(authors: List<Pair<MediaAuthor, Int>>, selected: String?, onSelect: (String?) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(
+            selected = selected != null,
+            onClick = { open = true },
+            label = {
+                Text(authors.firstOrNull { it.first.key == selected }?.first?.name ?: "People", maxLines = 1)
+            },
+            leadingIcon = { Icon(Icons.Filled.Person, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            trailingIcon = { Icon(Icons.Filled.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Teal),
+        )
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text(if (selected == null) "✓ Everyone" else "Everyone") },
+                onClick = { onSelect(null); open = false },
+            )
+            authors.forEach { (author, count) ->
+                DropdownMenuItem(
+                    text = { Text((if (author.key == selected) "✓ " else "") + "${author.name} ($count)") },
+                    onClick = { onSelect(author.key); open = false },
+                )
             }
         }
     }
@@ -257,7 +372,12 @@ private fun LibraryCard(
     onCancelDownload: () -> Unit,
 ) {
     val item = entry.item
-    val thumbPath = rememberSmallFilePath(item.thumbnailFileId)
+    val telegramThumb = rememberSmallFilePath(item.thumbnailFileId)
+    val telegramThumbBlack = rememberIsAlmostBlack(telegramThumb)
+    val needsFrame = item.kind == MediaKind.VIDEO && (item.thumbnailFileId == null || telegramThumbBlack)
+    val frame = rememberVideoFrame(entry, enabled = needsFrame)
+    val thumbPath = frame.path ?: telegramThumb
+    val durationMs = rememberDurationMs(entry)
     Column(
         Modifier.clip(RoundedCornerShape(14.dp)).background(InkCard).clickable(onClick = onClick).padding(bottom = 10.dp),
     ) {
@@ -268,13 +388,15 @@ private fun LibraryCard(
             contentAlignment = Alignment.Center,
         ) {
             thumbPath?.let { path ->
+                val context = LocalPlatformContext.current
                 AsyncImage(
-                    model = remember(path) { File(path) },
+                    model = remember(path) { ImageRequest.Builder(context).data(File(path)).crossfade(true).build() },
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+            if (frame.loading) SkeletonPulse(Modifier.fillMaxSize())
             Icon(
                 if (item.kind == MediaKind.AUDIO) Icons.Filled.MusicNote else Icons.Filled.PlayArrow,
                 contentDescription = null,
@@ -288,13 +410,13 @@ private fun LibraryCard(
                 onCancel = onCancelDownload,
                 modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
             )
-            if (item.durationMs > 0) {
+            if (durationMs > 0) {
                 Box(
                     Modifier.align(Alignment.BottomEnd).padding(6.dp)
                         .clip(RoundedCornerShape(6.dp)).background(Ink.copy(alpha = 0.75f))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
-                    Text(formatHms(item.durationMs), style = MaterialTheme.typography.labelMedium)
+                    Text(formatHms(durationMs), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -317,6 +439,61 @@ private fun LibraryCard(
             )
         }
     }
+}
+
+private class VideoFrame(val path: String?, val loading: Boolean)
+
+/** A frame grabbed from the video, for files whose Telegram thumbnail is missing or black. */
+@Composable
+private fun rememberVideoFrame(entry: LibraryEntry, enabled: Boolean): VideoFrame {
+    val telegram: TelegramService = koinInject()
+    var path by remember(entry.sourceId, entry.item.messageId) { mutableStateOf<String?>(null) }
+    var done by remember(entry.sourceId, entry.item.messageId) { mutableStateOf(false) }
+    LaunchedEffect(entry.sourceId, entry.item.messageId, enabled) {
+        // A saved frame shows at once, before the Telegram thumbnail is even checked.
+        if (path == null) path = orNull { telegram.savedVideoFramePath(entry.item, entry.sourceId) }
+        if (path == null && enabled) path = orNull { telegram.videoFramePath(entry.item, entry.sourceId) }
+        if (path != null || enabled) done = true
+    }
+    return VideoFrame(path, loading = enabled && !done)
+}
+
+/** Telegram's duration, or for documents the one read from the file header once the card shows. */
+@Composable
+private fun rememberDurationMs(entry: LibraryEntry): Long {
+    val telegram: TelegramService = koinInject()
+    var durationMs by remember(entry.sourceId, entry.item.messageId) { mutableStateOf(entry.item.durationMs) }
+    LaunchedEffect(entry.sourceId, entry.item.messageId) {
+        if (durationMs <= 0) durationMs = orNull { telegram.durationMs(entry.item, entry.sourceId) } ?: 0L
+    }
+    return durationMs
+}
+
+/** Like runCatching, but lets cancellation through so a left card stops at once. */
+private inline fun <T> orNull(block: () -> T?): T? =
+    try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+
+@Composable
+private fun rememberIsAlmostBlack(path: String?): Boolean {
+    var black by remember(path) { mutableStateOf(false) }
+    LaunchedEffect(path) {
+        if (path != null) black = withContext(Dispatchers.IO) { averageLuma(path) }?.let { it < ALMOST_BLACK_LUMA } ?: false
+    }
+    return black
+}
+
+// Stricter than the frame picker's rule: a dark but real Telegram thumbnail is kept.
+private const val ALMOST_BLACK_LUMA = 20f
+
+@Composable
+private fun SkeletonPulse(modifier: Modifier) {
+    val alpha by rememberInfiniteTransition(label = "skeleton").animateFloat(
+        initialValue = 0.04f,
+        targetValue = 0.16f,
+        animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
+        label = "skeletonAlpha",
+    )
+    Box(modifier.background(Color.White.copy(alpha = alpha)))
 }
 
 /** Corner overlay on a library card: download / in-progress (tap to cancel) / downloaded. */

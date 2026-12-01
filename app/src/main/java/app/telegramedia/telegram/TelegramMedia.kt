@@ -14,7 +14,12 @@ data class MediaItem(
     val mimeType: String?,
     /** TDLib file id of a thumbnail/cover, or null. */
     val thumbnailFileId: Int? = null,
+    /** Who posted it (the original author when forwarded into Saved Messages); null if unknown. */
+    val author: MediaAuthor? = null,
 )
+
+/** [key] is stable within a session and unique across users and chats. */
+data class MediaAuthor(val key: String, val name: String)
 
 /** Progress of a full offline download (download + copy out of TDLib's cache). */
 sealed interface DownloadState {

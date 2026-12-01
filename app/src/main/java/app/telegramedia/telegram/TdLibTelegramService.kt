@@ -1,10 +1,13 @@
 package app.telegramedia.telegram
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.util.Log
 import app.telegramedia.data.SettingsStore
 import app.telegramedia.tdlib.TdlibClient
+import app.telegramedia.util.averageLuma
 import app.telegramedia.tdlib.TdlibException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +25,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.drinkless.tdlib.TdApi
 import java.io.File
@@ -104,9 +112,16 @@ class TdLibTelegramService(
         pendingPhone = null
         parametersSent.set(false) // the fresh client negotiates parameters again
         smallFileCache.clear()
+        // The next account may differ: forget who "You" is and the per-message probe results.
+        selfUserId = 0L
+        authorNames.clear()
+        failedProbes.clear()
+        scope.launch { File(context.cacheDir, "thumbs").deleteRecursively() }
         // Drop stream sources bound to the dead client; otherwise they keep polling
         // (and pin) the old native client after a logout/relogin.
         fileServer.clearSources()
+        synchronized(streamKeys) { streamKeys.clear() }
+        offlineFileIds.clear()
         client = TdlibClient()
         subscribeUpdates()
         reconcileAuthState()
@@ -231,17 +246,93 @@ class TdLibTelegramService(
     }
 
     override suspend fun loadChatMedia(chatId: Long): List<MediaItem> {
-        val items = LinkedHashMap<Long, MediaItem>()
-        val filters = listOf(TdApi.SearchMessagesFilterVideo(), TdApi.SearchMessagesFilterAudio())
-        for (filter in filters) {
-            val found = runCatching {
-                client.send(TdApi.SearchChatMessages(chatId, null, "", null, 0, 0, 100, filter))
-            }.getOrNull() ?: continue
-            for (message in found.messages) {
-                message.toMediaItem()?.let { items[it.messageId] = it }
+        // Videos sent "as a file" (MKV with subtitles, uncompressed MP4) arrive as
+        // documents, so search those too and keep the ones that are media.
+        val filters = listOf(
+            TdApi.SearchMessagesFilterVideo(),
+            TdApi.SearchMessagesFilterAudio(),
+            TdApi.SearchMessagesFilterDocument(),
+        )
+        val pages = coroutineScope {
+            filters.map { filter -> async { searchAll(chatId, filter) } }.awaitAll()
+        }
+        val selfId = myUserId()
+        val items = LinkedHashMap<Long, Pair<MediaItem, AuthorRef?>>()
+        for (message in pages.flatten()) {
+            val item = message.toMediaItem() ?: continue
+            items[item.messageId] = item to message.authorRef(savedMessages = chatId == selfId)
+        }
+        val names = coroutineScope {
+            items.values.mapNotNull { it.second }.distinct()
+                .map { ref -> async { ref to authorName(ref, selfId) } }
+                .awaitAll().toMap()
+        }
+        return items.values
+            .map { (item, ref) -> item.copy(author = ref?.let { r -> names[r]?.let { MediaAuthor(r.key, it) } }) }
+            .sortedBy { it.messageId } // channel/posting order (oldest first)
+    }
+
+    /** A user, a chat, or a hidden forward name (no id). */
+    private data class AuthorRef(val userId: Long = 0, val chatId: Long = 0, val hiddenName: String? = null) {
+        val key get() = when {
+            userId != 0L -> "u$userId"
+            chatId != 0L -> "c$chatId"
+            else -> "h:$hiddenName"
+        }
+    }
+
+    /** In Saved Messages every message is ours, so the original author of a forward is more useful. */
+    private fun TdApi.Message.authorRef(savedMessages: Boolean): AuthorRef? {
+        if (savedMessages) {
+            when (val origin = forwardInfo?.origin) {
+                is TdApi.MessageOriginUser -> return AuthorRef(userId = origin.senderUserId)
+                is TdApi.MessageOriginChat -> return AuthorRef(chatId = origin.senderChatId)
+                is TdApi.MessageOriginChannel -> return AuthorRef(chatId = origin.chatId)
+                is TdApi.MessageOriginHiddenUser -> return AuthorRef(hiddenName = origin.senderName)
+                else -> {}
             }
         }
-        return items.values.sortedBy { it.messageId } // channel/posting order (oldest first)
+        return when (val sender = senderId) {
+            is TdApi.MessageSenderUser -> AuthorRef(userId = sender.userId)
+            is TdApi.MessageSenderChat -> AuthorRef(chatId = sender.chatId)
+            else -> null
+        }
+    }
+
+    private val authorNames = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var selfUserId = 0L
+
+    private suspend fun myUserId(): Long {
+        if (selfUserId == 0L) selfUserId = runCatching { client.send(TdApi.GetMe()).id }.getOrDefault(0L)
+        return selfUserId
+    }
+
+    private suspend fun authorName(ref: AuthorRef, selfId: Long): String? {
+        authorNames[ref.key]?.let { return it }
+        val name = when {
+            ref.userId != 0L && ref.userId == selfId -> "You"
+            ref.userId != 0L -> runCatching { client.send(TdApi.GetUser(ref.userId)) }.getOrNull()
+                ?.let { listOf(it.firstName, it.lastName).filter(String::isNotBlank).joinToString(" ") }
+            ref.chatId != 0L -> runCatching { client.send(TdApi.GetChat(ref.chatId)) }.getOrNull()?.title
+            else -> ref.hiddenName
+        }?.ifBlank { null } ?: return null
+        authorNames[ref.key] = name
+        return name
+    }
+
+    /** Page through a chat search, up to [MAX_SEARCH_RESULTS] messages. */
+    private suspend fun searchAll(chatId: Long, filter: TdApi.SearchMessagesFilter): List<TdApi.Message> {
+        val out = ArrayList<TdApi.Message>()
+        var from = 0L
+        while (out.size < MAX_SEARCH_RESULTS) {
+            val found = runCatching {
+                client.send(TdApi.SearchChatMessages(chatId, null, "", null, from, 0, 100, filter))
+            }.getOrNull() ?: break
+            out += found.messages
+            if (found.messages.isEmpty() || found.nextFromMessageId == 0L) break
+            from = found.nextFromMessageId
+        }
+        return out
     }
 
     private fun TdApi.Message.toMediaItem(): MediaItem? = when (val c = content) {
@@ -266,7 +357,34 @@ class TdLibTelegramService(
             mimeType = c.audio.mimeType,
             thumbnailFileId = c.audio.albumCoverThumbnail?.file?.id,
         )
+        is TdApi.MessageDocument -> c.document.mediaKind()?.let { kind ->
+            MediaItem(
+                messageId = id,
+                streamId = c.document.document.id,
+                title = c.document.fileName.ifBlank {
+                    c.caption.text.ifBlank { if (kind == MediaKind.AUDIO) "Audio" else "Video" }
+                },
+                durationMs = 0L, // documents carry no duration; mpv reads it on open
+                sizeBytes = c.document.document.size,
+                kind = kind,
+                mimeType = c.document.mimeType,
+                thumbnailFileId = c.document.thumbnail?.file?.id,
+            )
+        }
         else -> null
+    }
+
+    /** Media kind of a document by MIME type, then by extension (often sent as octet-stream). */
+    private fun TdApi.Document.mediaKind(): MediaKind? {
+        val mime = mimeType.lowercase()
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when {
+            mime.startsWith("video/") -> MediaKind.VIDEO
+            mime.startsWith("audio/") -> MediaKind.AUDIO
+            ext in VIDEO_EXTENSIONS -> MediaKind.VIDEO
+            ext in AUDIO_EXTENSIONS -> MediaKind.AUDIO
+            else -> null
+        }
     }
 
     override fun streamFile(streamId: Int, sizeBytes: Long): Flow<FileStreamState> = flow {
@@ -279,7 +397,26 @@ class TdLibTelegramService(
         // so another app on the device can't guess the URL and read what's streaming.
         val key = java.util.UUID.randomUUID().toString()
         val url = fileServer.register(key, TdlibStreamSource(client, streamId, sizeBytes))
+        synchronized(streamKeys) { streamKeys.getOrPut(streamId) { ArrayDeque() }.addLast(key) }
         emit(FileStreamState.Ready(url))
+    }
+
+    // Keys per file, oldest first: a double tap can open the same video in 2 players for a moment.
+    private val streamKeys = HashMap<Int, ArrayDeque<String>>()
+    // Running offline downloads per file id: 2 messages can share one file.
+    private val offlineFileIds = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+
+    override fun stopStreaming(streamId: Int) {
+        if (streamId == 0) return
+        val lastPlayer = synchronized(streamKeys) {
+            val keys = streamKeys[streamId] ?: return
+            // Unregister first, so a late mpv request can't restart the download.
+            fileServer.unregister(keys.removeFirst())
+            keys.isEmpty().also { if (it) streamKeys.remove(streamId) }
+        }
+        if (!lastPlayer) return
+        // The stream downloads to the end of the file; stop it, but keep what is already on disk.
+        if (!offlineFileIds.containsKey(streamId)) client.sendOneWay(TdApi.CancelDownloadFile(streamId, false))
     }
 
     private val smallFileCache = java.util.concurrent.ConcurrentHashMap<Int, String>()
@@ -291,6 +428,131 @@ class TdLibTelegramService(
             client.send(TdApi.DownloadFile(fileId, 1, 0, 0, true)) // synchronous: small file
         }.getOrNull() ?: return null
         return file.local.path.ifEmpty { null }?.also { smallFileCache[fileId] = it }
+    }
+
+    // One probe at a time: each one may download a few MB.
+    private val probeLock = Mutex()
+    private val failedProbes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    override suspend fun videoFramePath(item: MediaItem, sourceId: Long): String? {
+        if (item.streamId == 0 || item.kind != MediaKind.VIDEO) return null
+        val out = probeFile(item, sourceId, "jpg")
+        if (out.exists()) return out.path
+        val key = "frame:${sourceId}_${item.messageId}"
+        if (key in failedProbes) return null
+        return probeLock.withLock {
+            if (out.exists()) return@withLock out.path
+            val frame = probe(item, maxDownloads = 64) { retriever ->
+                val durationMs = durationOf(retriever)
+                if (durationMs != null) saveDuration(item, sourceId, durationMs)
+                bestFrame(retriever, durationMs ?: 0L)
+            }
+            if (frame == null) {
+                if (currentCoroutineContext().isActive) failedProbes += key
+                return@withLock null
+            }
+            withContext(Dispatchers.IO) {
+                out.parentFile?.mkdirs()
+                val tmp = File(out.path + ".tmp")
+                tmp.outputStream().use { frame.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+                frame.recycle()
+                tmp.renameTo(out)
+            }
+            out.path
+        }
+    }
+
+    override suspend fun savedVideoFramePath(item: MediaItem, sourceId: Long): String? =
+        withContext(Dispatchers.IO) { probeFile(item, sourceId, "jpg").takeIf { it.exists() }?.path }
+
+    override suspend fun durationMs(item: MediaItem, sourceId: Long): Long? {
+        if (item.durationMs > 0) return item.durationMs
+        if (item.streamId == 0) return null
+        savedDuration(item, sourceId)?.let { return it }
+        val key = "duration:${sourceId}_${item.messageId}"
+        if (key in failedProbes) return null
+        return probeLock.withLock {
+            savedDuration(item, sourceId)?.let { return@withLock it }
+            // The duration sits in the file header, so a few chunks are enough.
+            val durationMs = probe(item, maxDownloads = 8) { retriever ->
+                durationOf(retriever)?.also { saveDuration(item, sourceId, it) }
+            }
+            if (durationMs == null && currentCoroutineContext().isActive) failedProbes += key
+            durationMs
+        }
+    }
+
+    /** Open [item] with [MediaMetadataRetriever] over TDLib and run [block]. Cancelling stops the reads. */
+    private suspend fun <T> probe(item: MediaItem, maxDownloads: Int, block: (MediaMetadataRetriever) -> T?): T? {
+        // isActive turns false as soon as cancelling starts; the job only completes after the blocking reads end.
+        val job = currentCoroutineContext()[Job]
+        val source = TdlibFileDataSource(client, item.streamId, item.sizeBytes, maxDownloads) { job?.isActive == false }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            withContext(Dispatchers.IO) {
+                retriever.setDataSource(source)
+                block(retriever)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "probe failed (${item.sizeBytes} bytes)", e)
+            null
+        } finally {
+            runCatching { retriever.release() }
+            source.close()
+        }
+    }
+
+    private fun durationOf(retriever: MediaMetadataRetriever): Long? =
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.takeIf { it > 0 }
+
+    private fun probeFile(item: MediaItem, sourceId: Long, ext: String) =
+        File(context.cacheDir, "thumbs/${sourceId}_${item.messageId}.$ext")
+
+    private suspend fun savedDuration(item: MediaItem, sourceId: Long): Long? = withContext(Dispatchers.IO) {
+        runCatching { probeFile(item, sourceId, "duration").readText().toLong() }.getOrNull()
+    }
+
+    /** Blocking: call off the main thread. */
+    private fun saveDuration(item: MediaItem, sourceId: Long, durationMs: Long) {
+        runCatching {
+            val file = probeFile(item, sourceId, "duration")
+            file.parentFile?.mkdirs()
+            file.writeText(durationMs.toString())
+        }
+    }
+
+    /** Skip black intros and night scenes: the first bright enough frame, else the brightest. */
+    private fun bestFrame(retriever: MediaMetadataRetriever, durationMs: Long): Bitmap? {
+        var best: Bitmap? = null
+        var bestLuma = -1f
+        // Without a duration every position is 0, so one grab is enough.
+        val positions = if (durationMs > 0) FRAME_POSITIONS else listOf(0.0)
+        for (fraction in positions) {
+            val frame = frameAt(retriever, (durationMs * 1000 * fraction).toLong()) ?: continue
+            val luma = averageLuma(frame)
+            if (luma > bestLuma) {
+                best?.recycle()
+                best = frame
+                bestLuma = luma
+            } else {
+                frame.recycle()
+            }
+            if (bestLuma >= MIN_FRAME_LUMA) break
+        }
+        return best
+    }
+
+    private fun frameAt(retriever: MediaMetadataRetriever, atUs: Long): Bitmap? {
+        val option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+        val frame = runCatching {
+            if (Build.VERSION.SDK_INT >= 27) retriever.getScaledFrameAtTime(atUs, option, FRAME_WIDTH, FRAME_WIDTH)
+            else retriever.getFrameAtTime(atUs, option)
+        }.getOrNull() ?: return null
+        if (frame.width <= FRAME_WIDTH) return frame
+        return Bitmap.createScaledBitmap(frame, FRAME_WIDTH, frame.height * FRAME_WIDTH / frame.width, true)
+            .also { frame.recycle() }
     }
 
     override fun trimCache() {
@@ -367,6 +629,7 @@ class TdLibTelegramService(
         }
 
         if (initial.local.isDownloadingCompleted && finish(initial)) return@channelFlow
+        offlineFileIds.merge(fileId, 1, Int::plus) // released in awaitClose below
         trySend(DownloadState.Running(initial.local.downloadedSize, total))
 
         // Subscribe to progress BEFORE issuing the download, so a fast completion isn't missed.
@@ -385,7 +648,10 @@ class TdLibTelegramService(
         }
         started.getOrNull()?.let { if (it.local.isDownloadingCompleted) finish(it) }
 
-        awaitClose { collector.cancel() }
+        awaitClose {
+            collector.cancel()
+            offlineFileIds.computeIfPresent(fileId) { _, n -> (n - 1).takeIf { it > 0 } }
+        }
     }
 
     override fun cancelDownload(item: MediaItem) {
@@ -419,6 +685,12 @@ class TdLibTelegramService(
         const val CACHE_CAP_BYTES = 1_500_000_000L // ~1.5 GB
         const val IMMUNITY_DELAY_SECS = 3600 // 1h: files accessed within this window are kept regardless of the cap
         const val TAG = "Telegramedia"
+        const val MAX_SEARCH_RESULTS = 2000 // per filter and chat
+        const val FRAME_WIDTH = 480
+        val FRAME_POSITIONS = listOf(0.10, 0.25, 0.40, 0.60)
+        const val MIN_FRAME_LUMA = 40f
+        val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "m4v", "webm", "avi", "mov", "ts", "m2ts", "wmv", "flv", "3gp")
+        val AUDIO_EXTENSIONS = setOf("mka", "mp3", "m4a", "flac", "ogg", "opus", "wav", "aac", "wma")
     }
 
     private fun mapChat(chat: TdApi.Chat): TgChat {

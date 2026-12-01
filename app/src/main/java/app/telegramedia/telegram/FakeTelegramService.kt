@@ -99,6 +99,12 @@ class FakeTelegramService(private val context: Context) : TelegramService {
 
     override suspend fun smallFilePath(fileId: Int): String? = copyAsset("demo_thumb.jpg")
 
+    override fun stopStreaming(streamId: Int) { /* nothing downloads in demo mode */ }
+
+    override suspend fun videoFramePath(item: MediaItem, sourceId: Long): String? = null
+    override suspend fun savedVideoFramePath(item: MediaItem, sourceId: Long): String? = null
+    override suspend fun durationMs(item: MediaItem, sourceId: Long): Long? = item.durationMs.takeIf { it > 0 }
+
     override fun trimCache() { /* no-op in demo mode */ }
 
     override fun downloadForOffline(item: MediaItem, sourceId: Long): Flow<DownloadState> = flow {

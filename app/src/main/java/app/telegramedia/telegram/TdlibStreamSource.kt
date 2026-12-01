@@ -8,7 +8,7 @@ import org.drinkless.tdlib.TdApi
 /**
  * [StreamSource] backed by a TDLib file. `getFile` is a cheap local query, so
  * the server can poll it; `seekTo` issues an offset [TdApi.DownloadFile] so
- * forward seeks fetch the needed region.
+ * seeks fetch the needed region.
  */
 class TdlibStreamSource(
     private val client: TdlibClient,
@@ -21,7 +21,7 @@ class TdlibStreamSource(
 
     /**
      * Latest file state, cached for [CACHE_TTL_NANOS] so the HTTP server's tight
-     * read loop (which calls size/path/availableEnd repeatedly) issues at most one
+     * read loop (which calls size/path repeatedly) issues at most one
      * `getFile` per interval instead of one per accessor per iteration.
      */
     private fun current(): TdApi.File? {
@@ -42,14 +42,18 @@ class TdlibStreamSource(
 
     override fun path(): String? = current()?.local?.path?.ifEmpty { null }
 
-    override fun availableEnd(): Long {
-        val file = current() ?: return 0
-        val local = file.local
-        return if (local.isDownloadingCompleted) totalOf(file)
-        else local.downloadOffset + local.downloadedPrefixSize
+    override fun readableFrom(offset: Long): Long = runBlocking {
+        runCatching { client.send(TdApi.GetFileDownloadedPrefixSize(fileId, offset)).size }.getOrDefault(0L)
     }
 
     override fun seekTo(offset: Long) {
+        // Skip when the running download is about to reach [offset]: restarting it would only thrash.
+        val local = current()?.local
+        if (local != null && local.isDownloadingActive) {
+            val head = local.downloadOffset + local.downloadedPrefixSize
+            if (offset >= local.downloadOffset && offset <= head + HEAD_SLACK_BYTES) return
+        }
+        cachedAtNanos = 0L // the next current() must see the new download offset
         runBlocking {
             runCatching { client.send(TdApi.DownloadFile(fileId, 32, offset, 0, false)) }
         }
@@ -57,5 +61,6 @@ class TdlibStreamSource(
 
     private companion object {
         const val CACHE_TTL_NANOS = 100_000_000L // 100 ms
+        const val HEAD_SLACK_BYTES = 2L shl 20 // 2 MiB
     }
 }

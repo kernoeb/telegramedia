@@ -9,6 +9,7 @@ import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
@@ -23,8 +24,8 @@ interface StreamSource {
     /** Local file path to read from, or null until it exists. */
     fun path(): String?
 
-    /** Absolute byte index up to which bytes are currently readable from [path]. */
-    fun availableEnd(): Long
+    /** How many bytes are readable from [path] starting at [offset]. A TDLib file can have holes. */
+    fun readableFrom(offset: Long): Long
 
     /** Ask the source to make bytes available starting at [offset] (e.g. an offset download). */
     fun seekTo(offset: Long)
@@ -69,6 +70,11 @@ class HttpStreamServer {
         ensureStarted()
         sources[key] = source
         return "http://127.0.0.1:$port/$key"
+    }
+
+    /** Drop one source: later requests for [key] get a 404. */
+    fun unregister(key: String) {
+        sources.remove(key)
     }
 
     /** Drop all registered sources, releasing the [StreamSource]s (and any TDLib
@@ -119,10 +125,10 @@ class HttpStreamServer {
         //  - a file trimCache deleted reports a stale-high prefix but length 0 → re-download
         //  - a pre-allocated file reports a high length but a small prefix → re-download
         // so the trimmed-file recovery still works without the per-request thrash.
-        val availAtStart = source.availableEnd()
+        val readyAtStart = source.readableFrom(start)
         val onDisk = source.path()?.let { java.io.File(it).length() } ?: 0L
-        val readableEnd = minOf(availAtStart, onDisk)
-        Log.i(TAG, "serve key=$key start=$start availAtStart=$availAtStart onDisk=$onDisk total=$total")
+        val readableEnd = minOf(start + readyAtStart, onDisk)
+        Log.i(TAG, "serve key=$key start=$start readyAtStart=$readyAtStart onDisk=$onDisk total=$total")
         if (readableEnd <= start) source.seekTo(start)
 
         val out = BufferedOutputStream(socket.getOutputStream())
@@ -149,10 +155,11 @@ class HttpStreamServer {
         var raf: RandomAccessFile? = null
         var stalledMs = 0L
         var wrote = 0L
+        var end = pos
         try {
             while (pos < total) {
                 val path = source.path()
-                val end = source.availableEnd()
+                if (end <= pos) end = pos + source.readableFrom(pos)
                 // Open the file lazily; it may not exist on disk for the first moment.
                 if (path != null && raf == null) {
                     raf = runCatching { RandomAccessFile(path, "r") }.getOrNull()
@@ -165,6 +172,12 @@ class HttpStreamServer {
                     if (stalledMs >= STALL_TIMEOUT_MS) {
                         Log.w(TAG, "serve key=$key stall: pos=$pos end=$end path=${path != null} wrote=$wrote")
                         break
+                    }
+                    // Hit a hole nothing is downloading (or the download moved elsewhere): ask again.
+                    // But not for a stopped stream or a connection mpv dropped on seek: that would steal the download.
+                    if (stalledMs > 0 && stalledMs % RESEEK_MS == 0L) {
+                        if (sources[key] !== source || clientGone(socket)) break
+                        source.seekTo(pos)
                     }
                     Thread.sleep(50)
                     stalledMs += 50
@@ -195,6 +208,16 @@ class HttpStreamServer {
         }
     }
 
+    // The client sends nothing after its request, so a read only returns when it closed the connection.
+    private fun clientGone(socket: Socket): Boolean = try {
+        socket.soTimeout = 1
+        socket.getInputStream().read() == -1
+    } catch (_: SocketTimeoutException) {
+        false
+    } catch (_: IOException) {
+        true
+    }
+
     private fun writeStatus(socket: Socket, code: Int) {
         runCatching {
             socket.getOutputStream()
@@ -205,6 +228,7 @@ class HttpStreamServer {
     private companion object {
         val RANGE = Regex("bytes=(\\d+)-")
         const val STALL_TIMEOUT_MS = 20_000L
+        const val RESEEK_MS = 1_000L
         const val TAG = "TgStream"
     }
 }
@@ -214,6 +238,6 @@ class StaticFileStreamSource(private val absolutePath: String) : StreamSource {
     private val length = java.io.File(absolutePath).length()
     override fun size() = length
     override fun path() = absolutePath
-    override fun availableEnd() = length
+    override fun readableFrom(offset: Long) = (length - offset).coerceAtLeast(0)
     override fun seekTo(offset: Long) {}
 }

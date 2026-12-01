@@ -7,7 +7,9 @@ import app.telegramedia.data.OfflineStore
 import app.telegramedia.data.SettingsStore
 import app.telegramedia.data.offlineKey
 import app.telegramedia.telegram.DownloadState
+import app.telegramedia.telegram.MediaAuthor
 import app.telegramedia.telegram.MediaItem
+import app.telegramedia.telegram.MediaKind
 import app.telegramedia.telegram.TelegramService
 import app.telegramedia.telegram.TgChat
 import kotlinx.coroutines.Job
@@ -28,6 +30,9 @@ import kotlinx.coroutines.launch
 
 /** A media item plus the source chat it came from. */
 data class LibraryEntry(val item: MediaItem, val sourceId: Long, val sourceTitle: String)
+
+/** The filtered list, with a counter that goes up each time a filter or the search changes. */
+data class LibraryView(val entries: List<LibraryEntry> = emptyList(), val filtersVersion: Int = 0)
 
 class LibraryViewModel(
     private val telegram: TelegramService,
@@ -52,6 +57,7 @@ class LibraryViewModel(
 
     private val _query = MutableStateFlow("")
     private val _sourceFilter = MutableStateFlow<Long?>(null)
+    private val _authorFilter = MutableStateFlow<String?>(null)
 
     // Offline downloads (persisted) keyed by "sourceId:messageId", and in-flight
     // download progress keyed the same way. The card renders from these.
@@ -64,6 +70,7 @@ class LibraryViewModel(
     val hasSelection: StateFlow<Boolean> = _hasSelection.asStateFlow()
     val query: StateFlow<String> = _query.asStateFlow()
     val sourceFilter: StateFlow<Long?> = _sourceFilter.asStateFlow()
+    val authorFilter: StateFlow<String?> = _authorFilter.asStateFlow()
 
     val downloads: StateFlow<Map<String, DownloadState>> = _downloads.asStateFlow()
     val offline: StateFlow<Map<String, OfflineEntry>> =
@@ -71,12 +78,34 @@ class LibraryViewModel(
             .map { list -> list.associateBy { it.key } }
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
-    val items: StateFlow<List<LibraryEntry>> =
-        combine(_all, _query, _sourceFilter) { all, q, filter ->
-            all.filter { entry ->
+    val kindFilter: StateFlow<MediaKind?> =
+        settings.kindFilter.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private var lastFilters: List<Any?>? = null
+    private var filtersVersion = 0
+
+    val view: StateFlow<LibraryView> =
+        combine(_all, _query, _sourceFilter, kindFilter, _authorFilter) { all, q, filter, kind, author ->
+            val filters = listOf(q, filter, kind, author)
+            if (lastFilters != null && filters != lastFilters) filtersVersion++
+            lastFilters = filters
+            val entries = all.filter { entry ->
                 (filter == null || entry.sourceId == filter) &&
+                    (kind == null || entry.item.kind == kind) &&
+                    (author == null || entry.item.author?.key == author) &&
                     (q.isBlank() || entry.item.title.contains(q, ignoreCase = true))
             }
+            LibraryView(entries, filtersVersion)
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, LibraryView())
+
+    /** Who posted the media in the current source and type, most active first. */
+    val authors: StateFlow<List<Pair<MediaAuthor, Int>>> =
+        combine(_all, _sourceFilter, kindFilter) { all, filter, kind ->
+            all.asSequence()
+                .filter { (filter == null || it.sourceId == filter) && (kind == null || it.item.kind == kind) }
+                .mapNotNull { it.item.author }
+                .groupingBy { it }.eachCount()
+                .toList().sortedByDescending { it.second }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     // Last selection we were asked to load. `selectedChatIds` is a plain Flow (not a
@@ -158,7 +187,15 @@ class LibraryViewModel(
     }
 
     fun setQuery(q: String) { _query.value = q }
-    fun setSourceFilter(id: Long?) { _sourceFilter.value = id }
+    fun setSourceFilter(id: Long?) {
+        _sourceFilter.value = id
+        _authorFilter.value = null // authors differ between sources
+    }
+    fun setAuthorFilter(key: String?) { _authorFilter.value = key }
+    fun setKindFilter(kind: MediaKind?) {
+        _authorFilter.value = null // authors differ between types
+        viewModelScope.launch { settings.setKindFilter(kind) }
+    }
 
     /** Start a full offline download of [entry], tracking progress under its key. */
     fun download(entry: LibraryEntry) {
@@ -176,7 +213,9 @@ class LibraryViewModel(
                             messageId = entry.item.messageId,
                             title = entry.item.title,
                             sizeBytes = state.sizeBytes,
-                            durationMs = entry.item.durationMs,
+                            // Documents carry no duration; the card's probe has usually saved one by now.
+                            durationMs = runCatching { telegram.durationMs(entry.item, entry.sourceId) }
+                                .getOrNull() ?: 0L,
                             kind = entry.item.kind,
                             mimeType = entry.item.mimeType,
                             thumbnailFileId = entry.item.thumbnailFileId,

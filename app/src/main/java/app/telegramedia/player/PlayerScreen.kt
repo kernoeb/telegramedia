@@ -109,6 +109,7 @@ fun PlayerScreen(
     // -1 = setting not loaded yet; gate the initial open on it so the buffer is
     // configured before loadfile. Offline (local) playback ignores prebuffer.
     val prebufferSecs by settings.prebufferSecs.collectAsStateWithLifecycle(initialValue = -1)
+    val subtitleLanguage by settings.subtitleLanguage.collectAsStateWithLifecycle(initialValue = null)
 
     var stream by remember { mutableStateOf<FileStreamState>(FileStreamState.Downloading(0, 0)) }
     val resolvedPath = (stream as? FileStreamState.Ready)?.localPath
@@ -137,6 +138,8 @@ fun PlayerScreen(
         }
         onDispose {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // The player brightness applies to the player only: give the rest of the app back to the system setting.
+            window?.let { it.attributes = it.attributes.apply { screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE } }
             controller?.show(WindowInsetsCompat.Type.systemBars())
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
@@ -160,10 +163,12 @@ fun PlayerScreen(
     }
     // Open only once both the surface is attached and the source path is resolved,
     // so loadfile is never issued before mpv has a render surface.
-    LaunchedEffect(resolvedPath, surfaceReady, startPos, prebufferSecs) {
+    LaunchedEffect(resolvedPath, surfaceReady, startPos, prebufferSecs, subtitleLanguage) {
+        val language = subtitleLanguage ?: return@LaunchedEffect
         if (resolvedPath != null && surfaceReady && startPos >= 0 && prebufferSecs >= 0 && !opened) {
             opened = true
             engine.setBufferSeconds(if (localPath.isNotEmpty()) 0 else prebufferSecs)
+            engine.setSubtitleLanguages(SubtitleLanguages.byId(language).codes)
             engine.open(resolvedPath, startPos)
         }
     }
@@ -228,6 +233,7 @@ fun PlayerScreen(
                 settings.savePositionAsync(resumeKey, pos)
             }
             engine.release()
+            if (localPath.isEmpty()) telegram.stopStreaming(streamId)
             telegram.trimCache() // bound the on-disk download cache after watching
         }
     }
