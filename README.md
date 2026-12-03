@@ -23,11 +23,14 @@ whole file is downloaded) via a small loopback HTTP server.
 - 📥 Offline downloads: fully download a video/audio and watch it with no connection
 - 🗑️ Storage management: delete offline downloads and clear the streamed cache
 - 🐢 Head-start buffer: optionally pre-buffer 30 s–2 min before playback to ride out a poor connection
-- 💬 Real subtitles: SRT, ASS and PGS, with adjustable size
+- 💬 Real subtitles: SRT, ASS and PGS, with adjustable size and a default language
 - 🔊 Multiple audio and subtitle tracks, switchable on the fly
 - 📚 Unified library: aggregates videos across the chats you pick, not one chat at a time
+- 📄 Files sent as documents: MKV episodes and uncompressed MP4s show up next to regular videos
+- 🖼️ Thumbnails and durations for every file: grabbed from the video when Telegram has none, or only a black one
 - 🔄 Fresh library: newly-posted videos appear on returning to the screen or pulling to refresh
-- 🔎 Search and filter by source
+- 🔎 Search, and filter by type (all, videos, audio), person or source
+- ⏫ Jump to the newest or oldest items in one tap
 - ⏯️ Resume playback: per-video watch positions, restored on reopen
 - 👆 Gesture controls: swipe for brightness/volume, double-tap to seek
 - 🚀 Adjustable playback speed
