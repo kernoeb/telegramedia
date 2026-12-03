@@ -36,19 +36,6 @@ whole file is downloaded) via a small loopback HTTP server.
 - 🚀 Adjustable playback speed
 - 🔐 Phone login, with 2FA support
 - 🌙 Clean dark UI built with Jetpack Compose
-- 🧪 Demo mode: try the whole app with no Telegram account
-
-## Demo mode vs. real mode
-
-The app runs **out of the box in demo mode** - no Telegram account needed. When no
-`secrets.properties` is present, dependency injection selects an in-memory
-`FakeTelegramService` with sample chats and a bundled test clip:
-
-- login code: **`12345`** (use **`00000`** to exercise the 2FA-password step)
-- 2FA password: **`hunter2`**
-
-Provide real Telegram API credentials (below) to switch to the live TDLib-backed
-service.
 
 ## Prerequisites
 
@@ -60,7 +47,7 @@ service.
 - **NDK 27.1.12297006** - only if you intend to rebuild TDLib; the native library is
   already vendored
 
-## Telegram API credentials (real mode)
+## Telegram API credentials
 
 1. Sign in at <https://my.telegram.org> → **API development tools**.
 2. Create an app and copy your **`api_id`** and **`api_hash`**.
@@ -74,20 +61,26 @@ service.
    TELEGRAM_API_HASH=your_api_hash_here
    ```
 
-`secrets.properties` is **gitignored** and must never be committed. Leaving it absent
-keeps the app in demo mode. Note that your `api_hash` is compiled into any APK you
+`secrets.properties` is **gitignored** and must never be committed. Note that your `api_hash` is compiled into any APK you
 distribute (this is inherent to Telegram clients) - each distributor should use their
 own credentials.
 
 ## Build & run
 
 ```sh
-# Debug build to a connected device (works in demo mode with no secrets)
+# Debug build to a connected device
 ./gradlew installDebug
 
 # Unsigned/release APK
 ./gradlew assembleRelease
 ```
+
+### Demo mode (development only)
+
+Without `secrets.properties`, the app builds in demo mode: an in-memory
+`FakeTelegramService` with sample chats and a bundled test clip. Log in with any phone
+number and the code `12345`. Use `00000` to reach the 2FA step, with the password
+`hunter2`.
 
 ### Signing a release (optional)
 
